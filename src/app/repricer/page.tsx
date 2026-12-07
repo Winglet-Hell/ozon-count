@@ -12,6 +12,7 @@ import { ozonConnectionStore } from "@/lib/persistentStores";
 import { cn } from "@/lib/utils";
 import { useAppState } from "@/components/StoreProvider";
 import { buildSkuEconomics, skuUnitEconomics, pretaxProfitAt, profitAt, breakEvenOf, type UnitEconomics } from "@/lib/unitEconomics";
+import { isReturnRow, isSaleRow, LIMIT_DISCOUNT_TYPE } from "@/lib/accrualTypes";
 import { suggestCogs } from "@/lib/cogsSuggest";
 import { parseStockReport, syncCogsFromStock, type StockSync } from "@/lib/stockReport";
 
@@ -125,16 +126,20 @@ export default function RepricerPage() {
     incomeTaxRate
   } = useAppState();
 
-  // Fallback Ozon discount from the report: share of "баллы за скидки" in what the seller receives
-  // (sales net of returns). Used only when the template has no customer price.
+  // Fallback Ozon discount from the report: share of Ozon's discount in what the seller receives
+  // (sales net of returns). Before December 2026 it came as "баллы за скидки"; since then the report has
+  // no points, and the parser adds the same discount as a calculated row (see lib/accrualTypes).
+  // Used only when the template has no customer price.
   const accrualsDiscountMap = useMemo(() => {
     if (!accrualsResult) return {};
 
     const map: Record<string, { revenue: number; compensation: number }> = {};
     accrualsResult.skuTransactions.forEach(tx => {
       const type = tx.type.toLowerCase();
-      const isRevenue = type.includes("выручка");
-      const isCompensation = type.includes("баллы за скидки") || tx.group.toLowerCase().includes("баллы за скидки");
+      const isRevenue = isSaleRow(tx.group, tx.type) || isReturnRow(tx.group, tx.type);
+      const isCompensation =
+        type.includes("баллы за скидки") || tx.group.toLowerCase().includes("баллы за скидки") ||
+        ((tx.group === "Продажи" || tx.group === "Возвраты") && tx.type === LIMIT_DISCOUNT_TYPE);
       if (!isRevenue && !isCompensation) return;
       if (!map[tx.sku]) map[tx.sku] = { revenue: 0, compensation: 0 };
       if (isRevenue) map[tx.sku].revenue += tx.amount;

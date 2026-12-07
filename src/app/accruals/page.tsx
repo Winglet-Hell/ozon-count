@@ -6,6 +6,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import { Header } from "@/components/Header";
 import { parseAccrualsReport, parseCogsCsv, parseCogsXlsx, fetchArchivedCogs, loadDefaultCogs, type AccrualsBreakdownItem } from "@/lib/parseAccruals";
 import { computeVat, splitFlowForVat, isVatFree, vatFraction, type VatResult } from "@/lib/vat";
+import { isCommission, isLimitDiscountRow, isReturnRow, isSaleRow } from "@/lib/accrualTypes";
 import { suggestCogs } from "@/lib/cogsSuggest";
 import { buildCategoryEconomics, getCategoryFromArticle, type CategoryEconomics } from "@/lib/categoryEconomics";
 import { cn } from "@/lib/utils";
@@ -43,12 +44,6 @@ const formatShare = (value: number) => (value > 0 && value < 0.05 ? "<0,1%" : fo
 
 const isSalesGroup = (group: string) => group.toLowerCase().includes("продажи");
 const isReturnsGroup = (group: string) => group.toLowerCase().includes("возвраты");
-
-const isCommission = (group: string, type: string): boolean => {
-  const g = group.toLowerCase();
-  const t = type.toLowerCase();
-  return g.includes("вознаграждение") || g.includes("комисси") || t.includes("вознаграждение") || t.includes("комисси");
-};
 
 const isLogistics = (group: string, type: string): boolean => {
   const g = group.toLowerCase();
@@ -206,12 +201,12 @@ export default function AccrualsPage() {
 
       const category = getCategoryFromArticle(tx.sku);
       const categoryRow = categoryData[category] ?? (categoryData[category] = { sold: 0, returned: 0, revenue: 0 });
-      // Продажи категории — та же база, что у всей страницы: выручка, баллы за скидки
-      // и программы партнеров за вычетом возвратов. Одна «Выручка» — только доля покупателя
+      // Продажи категории — та же база, что у всей страницы: по предельным ценам, за вычетом возвратов.
+      // Одна «Сумма реализации» (раньше «Выручка») — только доля покупателя
       categoryRow.revenue += tx.amount;
 
-      const isSale = tx.group === "Продажи" && tx.type === "Выручка";
-      const isReturn = tx.group === "Возвраты" && tx.type === "Возврат выручки";
+      const isSale = isSaleRow(tx.group, tx.type);
+      const isReturn = isReturnRow(tx.group, tx.type);
 
       if (isSale || isReturn) {
         const cogsRateVal = skuCogs[tx.sku] || 0;
@@ -664,7 +659,7 @@ export default function AccrualsPage() {
 
   // Итог периода одной строкой: от продаж до чистой прибыли. В моделировании рядом — факт для сравнения
   const resultSteps: ResultStep[] = [
-    { label: "Продажи", value: salesBase, actual: actualSalesBase, hint: "Выручка, баллы за скидки и программы партнеров — с НДС, до возвратов" },
+    { label: "Продажи", value: salesBase, actual: actualSalesBase, hint: "По предельным ценам: сумма реализации, скидка покупателю за счёт Ozon (до декабря 2026 — баллы за скидки) и программы партнеров. С НДС, до возвратов" },
     { label: "Списания Ozon", sign: "−", value: ozonSpend, actual: actualSalesBase - actualNetResult, cost: true, hint: "Комиссия, логистика, реклама, возвраты и остальные услуги" },
     { label: "К выплате", sign: "=", value: adjustedNetResultFromFlows, actual: actualNetResult, hint: "Что Ozon перечисляет за период" },
     { label: "Себестоимость", sign: "−", value: totalProductionCogs, actual: actualProductionCogs, cost: true, hint: "Производство проданного товара за вычетом вернувшихся на склад" },
@@ -685,6 +680,9 @@ export default function AccrualsPage() {
       hint: `${incomeTaxRate}% с прибыли до налога. Посчитан за период, без убытков прошлых периодов и расходов вне Ozon`
     }
   ];
+
+  // Отчет нового образца (с декабря 2026): в нем есть расчетная скидка до предельной цены — см. accrualTypes
+  const hasLimitDiscount = result?.breakdown.some((item) => isLimitDiscountRow(item.type)) ?? false;
 
   // Прибыль по видам товара — по факту периода, та же модель, что итог страницы
   const categoryEconomics = useMemo(
@@ -1177,6 +1175,19 @@ export default function AccrualsPage() {
                       зарплаты, аренды, бухгалтерии, поэтому в прибыльном месяце он здесь завышен.
                     </span>
                   </p>
+
+                  {hasLimitDiscount && (
+                    <p className="text-xs text-slate-400 flex items-start gap-1.5 max-w-5xl">
+                      <Info className="w-3.5 h-3.5 shrink-0 mt-px" />
+                      <span>
+                        С 1 декабря 2026 Ozon не начисляет баллы за скидки: скидку покупателю он вычитает из своего
+                        вознаграждения, а остаток доплачивает «Пересчётом стоимости услуг». К выплате выходит столько же,
+                        сколько при баллах. Чтобы продажи, комиссия и цена безубыточности считались от предельной цены,
+                        как в прошлых месяцах и в репрайсере, в детализацию добавлены две равные строки «Скидка покупателю…
+                        (расчёт)»: в продажах и в вознаграждении. К выплате и НДС они ничего не добавляют.
+                      </span>
+                    </p>
+                  )}
                 </div>
 
                 <div className="space-y-4">
@@ -1189,6 +1200,7 @@ export default function AccrualsPage() {
                     incomeTaxRate={incomeTaxRate}
                     onIncomeTaxRateChange={setIncomeTaxRate}
                     incomeTaxAmount={taxAmount}
+                    hasLimitDiscount={hasLimitDiscount}
                   />
 
                   <MoneyStructure
@@ -1557,8 +1569,9 @@ function MoneyStructure({
       summaryValue={formatCurrency(netProfit)}
     >
       <p className="text-sm text-slate-500 mb-6">
-        Все доли — от продаж с НДС ({formatCurrency(base)}): выручка, баллы за скидки и программы
-        партнеров. Возвраты комиссий и отмены начислений уменьшают свою статью, поэтому строки
+        Все доли — от продаж с НДС по предельным ценам ({formatCurrency(base)}): сумма реализации, скидка
+        покупателю за счёт Ozon (раньше — баллы за скидки) и программы партнеров. Возвраты комиссий
+        и отмены начислений уменьшают свою статью, поэтому строки
         и прибыль в сумме дают ровно 100%.
         {units > 0 && ` Вторая колонка — сколько это в среднем на одну проданную единицу.`}
       </p>
@@ -1771,7 +1784,8 @@ function TaxPanel({
   onCogsVatShareChange,
   incomeTaxRate,
   onIncomeTaxRateChange,
-  incomeTaxAmount
+  incomeTaxAmount,
+  hasLimitDiscount
 }: {
   vat: VatResult;
   vatRate: number;
@@ -1781,6 +1795,8 @@ function TaxPanel({
   incomeTaxRate: number;
   onIncomeTaxRateChange: (v: number) => void;
   incomeTaxAmount: number;
+  /** В отчете есть расчетная скидка до предельной цены — в базу НДС она не входит */
+  hasLimitDiscount: boolean;
 }) {
   const isRefund = vat.vatPayable < 0;
 
@@ -1803,7 +1819,7 @@ function TaxPanel({
           <div className="divide-y divide-slate-100">
             <VatRow
               label="НДС исчислен с реализации"
-              caption={`База ${formatCurrency(vat.revenueGross, true)} — выручка, баллы за скидки и программы партнеров за вычетом возвратов`}
+              caption={`База ${formatCurrency(vat.revenueGross, true)} — продажи за вычетом возвратов по строкам Ozon${hasLimitDiscount ? ", без расчетной скидки до предельной цены" : ""}`}
               value={vat.vatOutput}
               sign="plus"
             />

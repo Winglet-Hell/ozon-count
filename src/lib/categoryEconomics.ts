@@ -1,4 +1,5 @@
 import type { AccrualsSummary } from "./parseAccruals";
+import { isReturnRow, isSaleRow } from "./accrualTypes";
 import { computeVat, splitFlowForVat } from "./vat";
 
 /** Вид товара по артикулу: «6-835-4/1-38-39. Чуни темно-бежевые» → «Чуни» */
@@ -17,7 +18,7 @@ export interface CategoryEconomics {
   name: string;
   sold: number;
   returned: number;
-  /** Продажи с НДС — выручка, баллы и программы партнеров до возвратов, как база всей страницы */
+  /** Продажи с НДС по предельным ценам — до возвратов, как база всей страницы */
   sales: number;
   cogs: number;
   vatPayable: number;
@@ -60,12 +61,12 @@ export function buildCategoryEconomics(
 
     if (tx.group.toLowerCase().includes("продажи")) acc.sales += tx.amount;
     const unitCogs = skuCogs[tx.sku] || 0;
-    if (tx.group === "Продажи" && tx.type === "Выручка") {
-      // Строка выручки с минусом — сторно продажи: единицу она забирает
+    if (isSaleRow(tx.group, tx.type)) {
+      // Строка продажи с минусом — сторно продажи: единицу она забирает
       const units = tx.amount < 0 ? -tx.quantity : tx.quantity;
       acc.sold += units;
       acc.cogs += units * unitCogs;
-    } else if (tx.group === "Возвраты" && tx.type === "Возврат выручки") {
+    } else if (isReturnRow(tx.group, tx.type)) {
       acc.returned += tx.quantity;
       acc.cogs -= tx.quantity * unitCogs;
     }

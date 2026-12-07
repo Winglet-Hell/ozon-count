@@ -1,4 +1,5 @@
 import JSZip from "jszip";
+import { isReturnRow, isSaleRow, LIMIT_DISCOUNT_FEE_GROUP, LIMIT_DISCOUNT_FEE_TYPE, LIMIT_DISCOUNT_TYPE } from "./accrualTypes";
 
 export interface AccrualsBreakdownItem {
   group: string;
@@ -30,7 +31,11 @@ export interface AccrualsSummary {
   netResult: number;
   breakdown: AccrualsBreakdownItem[];
   skuTransactions: SkuTransaction[];
+  /** 2 — разбор с расчетной скидкой до предельной цены (см. accrualTypes). У старых сохраненных разборов нет */
+  parserVersion?: number;
 }
+
+export const ACCRUALS_PARSER_VERSION = 2;
 
 const getColIndex = (cellRef: string): number => {
   const colLetter = cellRef.replace(/[0-9]/g, "");
@@ -182,10 +187,15 @@ interface AccrualsColumns {
   amount: number;
   sku: number;
   qty: number;
+  /** Предельная цена за штуку; на строках возвратов и сторно — с минусом */
+  limitPrice: number;
 }
 
 /** Ozon добавляет и переставляет строки над таблицей — ищем заголовок среди первых строк, а не во второй */
 const HEADER_SEARCH_ROWS = 10;
+
+/** До 7 декабря 2026 колонка называлась «Цена продавца»; «Предельная процентная ставка…» — другая колонка */
+const LIMIT_PRICE_HEADERS = ["предельная цена", "цена продавца"];
 
 const findAccrualsColumns = (header: string[]): AccrualsColumns | null => {
   const find = (name: string) => header.findIndex((h) => h && h.trim().toLowerCase().includes(name));
@@ -194,10 +204,32 @@ const findAccrualsColumns = (header: string[]): AccrualsColumns | null => {
     type: find("тип начисления"),
     amount: find("сумма итого"),
     sku: find("артикул"),
-    qty: find("количество")
+    qty: find("количество"),
+    limitPrice: header.findIndex((h) => h && LIMIT_PRICE_HEADERS.includes(h.trim().toLowerCase()))
   };
   return columns.group !== -1 && columns.type !== -1 && columns.amount !== -1 ? columns : null;
 };
+
+/**
+ * Разница между предельной ценой и строками отчета в продажах и возвратах одного артикула. В отчетах до декабря 2026
+ * она нулевая: выручка, баллы за скидки и программы партнеров в сумме дают ровно предельную цену × штуки.
+ * С декабря баллов нет, и разница — это скидка покупателю, которую Ozon покрыл из своего вознаграждения
+ */
+interface LimitPriceGap {
+  /** Предельная цена × штуки по строкам продаж */
+  salesAtLimit: number;
+  /** Все строки артикула в группе «Продажи» */
+  salesRows: number;
+  /** То же для возвратов: здесь суммы с минусом */
+  returnsAtLimit: number;
+  returnsRows: number;
+}
+
+/**
+ * Расчетная скидка нужна только отчетам нового образца. В старых разница — копейки там, где покупатель
+ * заплатил больше предельной цены (в октябре 2026 — 7 ₽ на 50 млн), и лишние строки только путали бы
+ */
+const LIMIT_DISCOUNT_MIN_SHARE = 0.005;
 
 export const parseAccrualsReport = async (file: File): Promise<AccrualsSummary> => {
   const zip = await JSZip.loadAsync(await file.arrayBuffer());
@@ -217,7 +249,31 @@ export const parseAccrualsReport = async (file: File): Promise<AccrualsSummary> 
   let totalOutflow = 0;
   const breakdownMap: Record<string, number> = {};
   const skuTotals = new Map<string, SkuTransaction>();
+  const limitGaps = new Map<string, LimitPriceGap>();
   const decode = cachedDecoder();
+
+  const addAccrual = (sku: string, grp: string, typ: string, qty: number, amount: number) => {
+    if (amount !== 0) {
+      const key = `${grp}::${typ}`;
+      breakdownMap[key] = (breakdownMap[key] || 0) + amount;
+      if (amount > 0) {
+        totalInflow += amount;
+      } else {
+        totalOutflow += amount;
+      }
+    }
+
+    if (sku) {
+      const key = `${sku}\u0001${grp}\u0001${typ}\u0001${amount < 0 ? "-" : "+"}`;
+      const total = skuTotals.get(key);
+      if (total) {
+        total.quantity += qty;
+        total.amount += amount;
+      } else {
+        skuTotals.set(key, { sku, group: grp, type: typ, quantity: qty, amount });
+      }
+    }
+  };
 
   await streamSheetRows(sheetFile, (rowXml) => {
     rowCount++;
@@ -228,7 +284,7 @@ export const parseAccrualsReport = async (file: File): Promise<AccrualsSummary> 
       const found = findAccrualsColumns(cells);
       if (found) {
         header.columns = found;
-        [found.group, found.type, found.amount, found.sku, found.qty].forEach((idx) => {
+        [found.group, found.type, found.amount, found.sku, found.qty, found.limitPrice].forEach((idx) => {
           if (idx !== -1) header.wanted[idx] = true;
         });
         return;
@@ -254,24 +310,25 @@ export const parseAccrualsReport = async (file: File): Promise<AccrualsSummary> 
     }
     const qty = columns.qty !== -1 ? parseFloat(cells[columns.qty] ?? "") || 0 : 0;
 
-    if (amount !== 0) {
-      const key = `${grp}::${typ}`;
-      breakdownMap[key] = (breakdownMap[key] || 0) + amount;
-      if (amount > 0) {
-        totalInflow += amount;
-      } else {
-        totalOutflow += amount;
-      }
-    }
+    addAccrual(sku, grp, typ, qty, amount);
 
-    if (sku) {
-      const key = `${sku}\u0001${grp}\u0001${typ}\u0001${amount < 0 ? "-" : "+"}`;
-      const total = skuTotals.get(key);
-      if (total) {
-        total.quantity += qty;
-        total.amount += amount;
+    const isSales = grp === "Продажи";
+    if (sku && columns.limitPrice !== -1 && (isSales || grp === "Возвраты")) {
+      let gap = limitGaps.get(sku);
+      if (!gap) limitGaps.set(sku, (gap = { salesAtLimit: 0, salesRows: 0, returnsAtLimit: 0, returnsRows: 0 }));
+      // Предельную цену несут строки самой продажи и возврата. Без нее считаем строку целиком «по предельной»:
+      // скидку тогда не знаем, и разницы она не дает
+      let atLimit = 0;
+      if (isSaleRow(grp, typ) || isReturnRow(grp, typ)) {
+        const limit = parseFloat((cells[columns.limitPrice] ?? "").replace(",", ".")) || 0;
+        atLimit = limit !== 0 && qty > 0 ? limit * qty : amount;
+      }
+      if (isSales) {
+        gap.salesAtLimit += atLimit;
+        gap.salesRows += amount;
       } else {
-        skuTotals.set(key, { sku, group: grp, type: typ, quantity: qty, amount });
+        gap.returnsAtLimit += atLimit;
+        gap.returnsRows += amount;
       }
     }
   });
@@ -283,6 +340,30 @@ export const parseAccrualsReport = async (file: File): Promise<AccrualsSummary> 
     throw new Error(
       "Неверный формат отчета начислений. Убедитесь, что загружаете правильный файл и в нем присутствуют колонки 'Группа услуг', 'Тип начисления' и 'Сумма итого, руб.'"
     );
+  }
+
+  // Скидка покупателю, которую с декабря 2026 Ozon вычитает из вознаграждения вместо баллов (см. accrualTypes):
+  // в продажи — до предельной цены, в вознаграждение — та же сумма с минусом. Возвраты — так же, с обратными знаками
+  let gapTotal = 0;
+  let limitTotal = 0;
+  limitGaps.forEach((gap) => {
+    gapTotal += Math.abs(gap.salesAtLimit - gap.salesRows) + Math.abs(gap.returnsAtLimit - gap.returnsRows);
+    limitTotal += Math.abs(gap.salesAtLimit) + Math.abs(gap.returnsAtLimit);
+  });
+  if (gapTotal > limitTotal * LIMIT_DISCOUNT_MIN_SHARE) {
+    const toKopecks = (value: number) => Math.round(value * 100) / 100;
+    limitGaps.forEach((gap, sku) => {
+      const salesDiscount = toKopecks(gap.salesAtLimit - gap.salesRows);
+      if (salesDiscount !== 0) {
+        addAccrual(sku, "Продажи", LIMIT_DISCOUNT_TYPE, 0, salesDiscount);
+        addAccrual(sku, LIMIT_DISCOUNT_FEE_GROUP, LIMIT_DISCOUNT_FEE_TYPE, 0, -salesDiscount);
+      }
+      const returnsDiscount = toKopecks(gap.returnsAtLimit - gap.returnsRows);
+      if (returnsDiscount !== 0) {
+        addAccrual(sku, "Возвраты", LIMIT_DISCOUNT_TYPE, 0, returnsDiscount);
+        addAccrual(sku, LIMIT_DISCOUNT_FEE_GROUP, LIMIT_DISCOUNT_FEE_TYPE, 0, -returnsDiscount);
+      }
+    });
   }
 
   const breakdown: AccrualsBreakdownItem[] = [];
@@ -315,7 +396,8 @@ export const parseAccrualsReport = async (file: File): Promise<AccrualsSummary> 
     totalOutflow,
     netResult: totalInflow + totalOutflow,
     breakdown,
-    skuTransactions: Array.from(skuTotals.values())
+    skuTransactions: Array.from(skuTotals.values()),
+    parserVersion: ACCRUALS_PARSER_VERSION
   };
 };
 

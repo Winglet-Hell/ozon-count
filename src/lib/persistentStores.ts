@@ -1,4 +1,5 @@
 import type { AccrualsSummary } from "./parseAccruals";
+import { isOutdatedSummary } from "./accrualTypes";
 
 /**
  * Данные, которые нужно помнить между перезагрузками страницы, — в хранилище браузера.
@@ -87,9 +88,17 @@ export const ozonConnectionStore = createPersistentStore<OzonConnection | null>(
     typeof (value as OzonConnection).apiKey === "string"
 );
 
-/** Последний отчет о начислениях: свернутый по артикулам, он весит сотни килобайт, а грузится заново секунды */
+/**
+ * Последний отчет о начислениях: свернутый по артикулам, он весит сотни килобайт, а грузится заново секунды.
+ * Отчет нового образца, разобранный до декабрьского исправления, не берем: по нему репрайсер посчитал бы
+ * безубыточность без комиссии Ozon. Страница попросит загрузить файл заново
+ */
 export const accrualsReportStore = createPersistentStore<AccrualsSummary | null>(
   "ozon-count:accruals-report",
   null,
-  (value) => isRecord(value) && Array.isArray((value as AccrualsSummary).breakdown) && Array.isArray((value as AccrualsSummary).skuTransactions)
+  (value) =>
+    isRecord(value) &&
+    Array.isArray((value as AccrualsSummary).breakdown) &&
+    Array.isArray((value as AccrualsSummary).skuTransactions) &&
+    !isOutdatedSummary(value as AccrualsSummary)
 );

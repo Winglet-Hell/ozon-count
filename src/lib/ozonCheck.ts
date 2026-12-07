@@ -3,6 +3,7 @@ import { columnName, type ParsedTemplate } from "./repricer";
 import { splitBarcodes } from "./stockReport";
 import type { OzonLivePrice } from "./ozonApi";
 import type { AccrualsSummary } from "./parseAccruals";
+import { isLimitDiscountRow } from "./accrualTypes";
 
 /**
  * Проверка: дает ли Ozon API те же данные, что файлы, которые сейчас скачиваются вручную.
@@ -238,7 +239,7 @@ export interface AccrualTotals {
 }
 
 export const COMMISSION_FIELDS = {
-  sale_amount: "Реализовано на сумму (похоже на «Выручку»)",
+  sale_amount: "Реализовано на сумму (похоже на «Сумму реализации», до декабря 2026 — «Выручку»)",
   commission: "Итоговая комиссия (похоже на «Вознаграждение Ozon»)",
   bonus: "Баллы за скидки",
   coinvestment: "Программы партнёров",
@@ -312,8 +313,7 @@ export interface TypeComparison {
 
 /** Отчет Excel по типам начислений (группы сложены) рядом с API */
 export function compareAccrualTypes(summary: AccrualsSummary, apiByType: Map<string, number>): TypeComparison[] {
-  const fileByType = new Map<string, number>();
-  for (const item of summary.breakdown) fileByType.set(item.type, (fileByType.get(item.type) ?? 0) + item.amount);
+  const fileByType = typeTotals(summary);
 
   const names = new Set([...fileByType.keys(), ...apiByType.keys()]);
   return [...names]
@@ -321,10 +321,16 @@ export function compareAccrualTypes(summary: AccrualsSummary, apiByType: Map<str
     .sort((a, b) => Math.abs(b.file ?? b.api ?? 0) - Math.abs(a.file ?? a.api ?? 0));
 }
 
-/** Типы начислений отчета: название → сумма по всем группам. Для сравнения двух отчетов Excel */
+/**
+ * Типы начислений отчета: название → сумма по всем группам. Для сравнения с API и двух отчетов Excel.
+ * Без расчетной скидки до предельной цены: ее добавляет разбор, в файле Ozon и в API ее нет
+ */
 export function typeTotals(summary: AccrualsSummary): Map<string, number> {
   const totals = new Map<string, number>();
-  for (const item of summary.breakdown) totals.set(item.type, (totals.get(item.type) ?? 0) + item.amount);
+  for (const item of summary.breakdown) {
+    if (isLimitDiscountRow(item.type)) continue;
+    totals.set(item.type, (totals.get(item.type) ?? 0) + item.amount);
+  }
   return totals;
 }
 

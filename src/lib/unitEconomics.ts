@@ -1,4 +1,5 @@
 import type { AccrualsSummary } from "./parseAccruals";
+import { isCommission, isReturnRow, isSaleRow } from "./accrualTypes";
 import { isVatFree, vatFraction } from "./vat";
 
 /**
@@ -56,10 +57,10 @@ const isPercentOfPrice = (group: string, type: string) => {
   const t = type.toLowerCase();
   return (
     g.includes("возвраты") ||
-    g.includes("вознаграждение") || t.includes("вознаграждение") || g.includes("комисси") || t.includes("комисси") ||
+    isCommission(group, type) ||
     g.includes("эквайринг") || t.includes("эквайринг") ||
     g.includes("продвижение в поиске") || t.includes("продвижение в поиске") ||
-    t.includes("возврат выручки") || t.includes("баллы за скидки") || g.includes("баллы за скидки")
+    t.includes("возврат выручки") || t.includes("возврат суммы реализации") || t.includes("баллы за скидки") || g.includes("баллы за скидки")
   );
 };
 
@@ -105,7 +106,6 @@ export function buildSkuEconomics(accruals: AccrualsSummary): SkuEconomicsModel 
     if (withoutArticle[key]) withoutArticle[key].amount -= tx.amount;
 
     const sku = perSku[tx.sku] || (perSku[tx.sku] = emptyTotals());
-    const lowerType = tx.type.toLowerCase();
 
     if (isRevenue(tx.group, tx.type, tx.amount)) {
       sku.revenue += tx.amount;
@@ -120,10 +120,10 @@ export function buildSkuEconomics(accruals: AccrualsSummary): SkuEconomicsModel 
 
     // Units sold — only from revenue rows, so compensation rows aren't double counted.
     // A negative revenue row is a sale reversal: its quantity is positive, but it takes the unit back
-    if (tx.group === "Продажи" && tx.quantity > 0 && (lowerType.includes("выручка") || lowerType.includes("доставлен покупателю"))) {
+    if (tx.quantity > 0 && (isSaleRow(tx.group, tx.type) || (tx.group === "Продажи" && tx.type.toLowerCase().includes("доставлен покупателю")))) {
       sku.quantity += tx.amount < 0 ? -tx.quantity : tx.quantity;
     }
-    if (tx.group === "Возвраты" && lowerType.includes("возврат выручки")) {
+    if (isReturnRow(tx.group, tx.type)) {
       sku.returned += tx.quantity;
     }
   });

@@ -5,6 +5,7 @@
  * Поэтому в «Финансовом потоке Ozon» НДС не участвует: он возникает только
  * в расчетах с бюджетом и считается в блоке «Реальная экономика».
  */
+import { isLimitDiscountRow } from "./accrualTypes";
 
 /** Общая ставка НДС с 01.01.2026 */
 export const DEFAULT_VAT_RATE = 22;
@@ -76,6 +77,9 @@ export interface VatFlowSplit {
 /**
  * Раскладывает начисления отчета на базу НДС, услуги с вычетом и операции вне НДС.
  * Работает и с фактическим, и со смоделированным списком операций.
+ *
+ * Расчетную скидку до предельной цены (с декабря 2026) пропускаем: две ее строки равны, налог от них
+ * не меняется, а база и вычеты остаются такими, как в строках Ozon.
  */
 export const splitFlowForVat = (
   items: { group: string; type: string; amount: number }[]
@@ -85,6 +89,7 @@ export const splitFlowForVat = (
   let servicesVatFreeGross = 0;
 
   items.forEach(({ group, type, amount }) => {
+    if (isLimitDiscountRow(type)) return;
     if (isRevenueGroup(group)) {
       revenueGross += amount;
     } else if (isVatFree(group, type)) {
